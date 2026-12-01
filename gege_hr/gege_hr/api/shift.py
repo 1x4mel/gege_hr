@@ -202,7 +202,8 @@ def team_schedule(from_date: str | None = None, to_date: str | None = None) -> d
     một list trần (shape cũ) nên trang đọc ``res.members`` = rỗng → "Lịch team" luôn
     0 nhân viên. Mỗi ca = một dòng ``my_schedule`` (ca xoay đã nhận diện / nhãn ca xoay
     chưa nhận diện) + ``shift_type_name`` + ``name`` / ``status`` của lịch ca ngày (SI)
-    nếu đã sinh — nút Huỷ / Hoàn tác một ngày cần hai trường này.
+    nếu đã sinh — nút Huỷ / Hoàn tác một ngày cần hai trường này — và ``has_punch``
+    (ngày đã có lượt chấm: không cho huỷ).
     """
     manager_emp, is_hr = _team_schedule_viewer()
     today = tz_utils.now_in_portal().date()
@@ -225,6 +226,23 @@ def team_schedule(from_date: str | None = None, to_date: str | None = None) -> d
                 inst[(r.get("employee"), str(r.get("work_date"))[:10])] = r
         except Exception:
             inst = {}
+    punched: set = set()
+    if inst:
+        try:
+            punched = {
+                r.get("shift_instance")
+                for r in frappe.db.get_all(
+                    "VN Attendance Work Session",
+                    filters={
+                        "shift_instance": ["in", [r.get("name") for r in inst.values()]],
+                        "docstatus": ["<", 2],
+                    },
+                    fields=["shift_instance", "actual_checkin", "actual_checkout"],
+                )
+                if r.get("actual_checkin") or r.get("actual_checkout")
+            }
+        except Exception:
+            punched = set()
     result = []
     for m in members:
         sched = my_schedule(employee=m.name, from_date=start.isoformat(), to_date=end.isoformat())
@@ -234,6 +252,8 @@ def team_schedule(from_date: str | None = None, to_date: str | None = None) -> d
             if si:
                 s["name"] = si.get("name")
                 s["status"] = si.get("status")
+                # Ngày đã chấm: FE ẩn nút Huỷ (set_shift_instance_status cũng chặn).
+                s["has_punch"] = si.get("name") in punched
         result.append(
             {
                 "name": m.get("name"),
@@ -1313,6 +1333,20 @@ def backfill_shift_instances(
     }
 
 
+def _instance_has_punch(shift_instance: str) -> bool:
+    """Phiên công (chưa huỷ) của lịch ca ngày đã có giờ vào / ra thật chưa."""
+    try:
+        ws = frappe.db.get_value(
+            "VN Attendance Work Session",
+            {"shift_instance": shift_instance, "docstatus": ["<", 2]},
+            ["actual_checkin", "actual_checkout"],
+            as_dict=True,
+        )
+    except Exception:
+        return False
+    return bool(ws and (ws.get("actual_checkin") or ws.get("actual_checkout")))
+
+
 @frappe.whitelist()
 def set_shift_instance_status(name: str, status: str) -> dict:
     """Manually flip ONE VN Employee Shift Instance's day status
@@ -1336,6 +1370,11 @@ def set_shift_instance_status(name: str, status: str) -> dict:
         frappe.throw(_("Ca đang diễn ra hoặc đã kết thúc — không đổi trạng thái bằng tay được."))
     if getattr(doc, "status", "") == status:
         return {"name": name, "status": status, "warning": ""}
+    # FIX 2026-12-01: engine KHÔNG cập nhật SI.status khi nhân viên chấm (ngày đã
+    # làm vẫn "Scheduled") → chặn huỷ / bỏ qua theo lượt chấm thật của phiên công,
+    # không theo status. Hoàn tác (Scheduled) vẫn cho.
+    if status in ("Cancelled", "Skipped") and _instance_has_punch(name):
+        frappe.throw(_("Ngày này đã có lượt chấm công — không huỷ / bỏ qua ca được."))
 
     doc.db_set("status", status, update_modified=True)
     _notify_schedule_updated(getattr(doc, "employee", None))

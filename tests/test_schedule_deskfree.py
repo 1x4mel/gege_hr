@@ -915,13 +915,27 @@ def test_team_schedule_attaches_instance_and_label(shift, monkeypatch):
         ],
     )
     db.rows["VN Employee Shift Instance"] = [
-        {"name": "SI-9", "employee": "E-2", "work_date": "2026-12-02", "status": "Scheduled", "docstatus": 1}
+        {"name": "SI-9", "employee": "E-2", "work_date": "2026-12-02", "status": "Scheduled", "docstatus": 1},
+        {
+            "name": "SI-10",
+            "employee": "E-3",
+            "work_date": "2026-12-02",
+            "status": "Scheduled",
+            "docstatus": 1,
+        },
+    ]
+    db.rows["VN Attendance Work Session"] = [
+        {"shift_instance": "SI-9", "docstatus": 0, "actual_checkin": "2026-12-02 08:31:00"},
+        {"shift_instance": "SI-10", "docstatus": 0, "actual_checkin": None, "actual_checkout": None},
     ]
     res = mod.team_schedule("2026-12-02", "2026-12-03")
     e2 = next(m for m in res["members"] if m["name"] == "E-2")
     d2, d3 = e2["shifts"]
     assert d2["shift_type_name"] == "Day" and d2["name"] == "SI-9" and d2["status"] == "Scheduled"
+    assert d2["has_punch"] is True  # ngày đã chấm → FE ẩn nút Huỷ
     assert d3["shift_type_name"] == "Day" and "name" not in d3
+    e3 = next(m for m in res["members"] if m["name"] == "E-3")
+    assert e3["shifts"][0]["has_punch"] is False
 
 
 def test_c2_team_schedule_plain_employee_denied(shift):
