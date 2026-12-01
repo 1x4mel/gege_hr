@@ -205,6 +205,19 @@ def test_hc2_stale_heartbeat_alerts_hr(health_mod):
     assert any("quá hạn" in (n.get("subject") or "") for n in stub.notifications)
 
 
+def test_alert_once_per_day_per_job(health_mod):
+    """FIX 2026-12-01: cùng một job đỏ chỉ báo 1 lần/ngày (cron */10 từng báo
+    144 lần/ngày/người)."""
+    stub, mod = health_mod
+    _stamp_all_jobs(stub, {"checkout_miss.run_hourly": 180})
+    first = mod.alert_if_unhealthy()
+    n = len(stub.notifications)
+    second = mod.alert_if_unhealthy()
+    assert first["alerted"] == 1
+    assert second["alerted"] == 0 and second["suppressed"] == 1
+    assert len(stub.notifications) == n
+
+
 def test_healthy_no_alert(health_mod):
     stub, mod = health_mod
     _stamp_all_jobs(stub)  # everything fresh
