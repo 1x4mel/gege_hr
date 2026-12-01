@@ -52,37 +52,7 @@ class VNEmployeeShiftInstance(Document):
         """
         if not (self.work_date and self.shift_type):
             return
-        st = frappe.get_cached_doc("Shift Type", self.shift_type)
-        start_time = getattr(st, "start_time", None)
-        end_time = getattr(st, "end_time", None)
-        if not (start_time and end_time):
-            return
-
-        planned_start, planned_end = tz_utils.planned_window(self.work_date, start_time, end_time)
-        # PHASE-1 FRAME: persist planned windows as naive PORTAL WALL.
-        self.planned_start = tz_utils.wall(planned_start).strftime("%Y-%m-%d %H:%M:%S")
-        self.planned_end = tz_utils.wall(planned_end).strftime("%Y-%m-%d %H:%M:%S")
-        self.is_overnight = 1 if tz_utils.is_overnight(start_time, end_time) else 0
-
-        # Half-day boundary at the midpoint of the shift.
-        mid = planned_start + (planned_end - planned_start) / 2
-        self.first_half_start = _fmt(planned_start)
-        self.first_half_end = _fmt(mid)
-        self.second_half_start = _fmt(mid)
-        self.second_half_end = _fmt(planned_end)
-
-        # Check-in / out windows from VN Shift Type custom-minute fields.
-        earliest_in = int(getattr(st, "vn_earliest_checkin_minutes", 60) or 60)
-        latest_in = int(getattr(st, "vn_latest_checkin_minutes", 30) or 30)
-        earliest_out = int(getattr(st, "vn_earliest_checkout_minutes", 30) or 30)
-        latest_out = int(getattr(st, "vn_latest_checkout_minutes", 60) or 60)
-        max_after = int(getattr(st, "vn_max_checkout_after_end_minutes", 360) or 360)
-
-        self.checkin_window_start = _fmt(planned_start - timedelta(minutes=earliest_in))
-        self.checkin_window_end = _fmt(planned_start + timedelta(minutes=latest_in))
-        self.checkout_window_start = _fmt(planned_end - timedelta(minutes=earliest_out))
-        self.checkout_window_end = _fmt(planned_end + timedelta(minutes=latest_out))
-        self.max_checkout_time = _fmt(planned_end + timedelta(minutes=max_after))
+        self.update(derived_times(self.work_date, self.shift_type))
 
     def _check_overlap(self):
         """Reject overlapping instances for the same employee (plan §6.2 validation)."""
@@ -107,6 +77,49 @@ class VNEmployeeShiftInstance(Document):
                 _("Ca này trùng giờ với ca đã tồn tại: {0}.").format(overlap),
                 frappe.ValidationError,
             )
+
+
+def derived_times(work_date, shift_type: str) -> dict:
+    """Planned window + half-day boundaries + check-in/out windows of one dated
+    shift, from the Shift Type VN custom fields (plan §3.5). ``{}`` when the
+    Shift Type has no start/end time.
+
+    Shared by ``validate`` and the rotating-shift rebind
+    (``utils.shift_rotation.apply_rotation``), which swaps a submitted
+    instance to another Shift Type and must derive exactly the same values.
+    """
+    st = frappe.get_cached_doc("Shift Type", shift_type)
+    start_time = getattr(st, "start_time", None)
+    end_time = getattr(st, "end_time", None)
+    if not (start_time and end_time):
+        return {}
+
+    planned_start, planned_end = tz_utils.planned_window(work_date, start_time, end_time)
+    # Half-day boundary at the midpoint of the shift.
+    mid = planned_start + (planned_end - planned_start) / 2
+
+    # Check-in / out windows from VN Shift Type custom-minute fields.
+    earliest_in = int(getattr(st, "vn_earliest_checkin_minutes", 60) or 60)
+    latest_in = int(getattr(st, "vn_latest_checkin_minutes", 30) or 30)
+    earliest_out = int(getattr(st, "vn_earliest_checkout_minutes", 30) or 30)
+    latest_out = int(getattr(st, "vn_latest_checkout_minutes", 60) or 60)
+    max_after = int(getattr(st, "vn_max_checkout_after_end_minutes", 360) or 360)
+
+    return {
+        # PHASE-1 FRAME: persist planned windows as naive PORTAL WALL.
+        "planned_start": _fmt(planned_start),
+        "planned_end": _fmt(planned_end),
+        "is_overnight": 1 if tz_utils.is_overnight(start_time, end_time) else 0,
+        "first_half_start": _fmt(planned_start),
+        "first_half_end": _fmt(mid),
+        "second_half_start": _fmt(mid),
+        "second_half_end": _fmt(planned_end),
+        "checkin_window_start": _fmt(planned_start - timedelta(minutes=earliest_in)),
+        "checkin_window_end": _fmt(planned_start + timedelta(minutes=latest_in)),
+        "checkout_window_start": _fmt(planned_end - timedelta(minutes=earliest_out)),
+        "checkout_window_end": _fmt(planned_end + timedelta(minutes=latest_out)),
+        "max_checkout_time": _fmt(planned_end + timedelta(minutes=max_after)),
+    }
 
 
 def _fmt(dt):

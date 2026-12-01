@@ -105,16 +105,71 @@ def _checkins_for(employee: str, day: date) -> list[dict]:
     )
 
 
-def _today_shift(employee: str, day: date) -> dict | None:
-    """Best-effort shift context for ``day`` from Frappe HR Shift Assignment."""
-    employee = emp_utils.emp_name(employee)
-    shift_name = frappe.db.get_value(
+def _covering_shift_type(employee: str, day: date) -> str | None:
+    """Shift Type của phân ca Active phủ ``day``.
+
+    FIX 2026-12-01: truy vấn cũ chỉ lọc ``start_date <= day`` — bỏ qua
+    ``end_date`` nên sau "Đổi ca 1 ngày" (phân ca gốc bị cắt end_date = day-1
+    nhưng vẫn Active) màn chấm công có thể lấy nhầm ca cũ. Nhiều phân ca cùng
+    phủ → lấy phân ca bắt đầu muộn nhất (phân ca 1 ngày thắng phân ca dài).
+    """
+    rows = frappe.db.get_all(
         "Shift Assignment",
-        {"employee": employee, "status": "Active", "start_date": ["<=", day], "docstatus": 1},
-        "shift_type",
+        filters={"employee": employee, "status": "Active", "start_date": ["<=", day], "docstatus": 1},
+        fields=["shift_type", "start_date", "end_date"],
+        order_by="start_date desc",
     )
+    for r in rows or []:
+        end = r.get("end_date")
+        if not end or getdate(end) >= day:
+            return r.get("shift_type")
+    return None
+
+
+def _today_shift(
+    employee: str, day: date, at: datetime | None = None, out_at: datetime | None = None
+) -> dict | None:
+    """Best-effort shift context for ``day`` from Frappe HR Shift Assignment.
+
+    Ca xoay (plans/plan-ca-xoay-hr.md): phân ca là nhóm → HR đã chốt thì lấy ca
+    chốt; ``out_at`` (đang chấm RA) → ca sẽ được chốt theo cặp vào–ra; ngày đã
+    nhận diện → ca của lịch ca ngày; chưa thì ca TẠM theo giờ ``at`` (mặc định
+    bây giờ) — đúng ca mà lượt VÀO bấm lúc này sẽ được tính.
+    """
+    employee = emp_utils.emp_name(employee)
+    shift_name = _covering_shift_type(employee, day)
     if not shift_name:
         return None
+    rotation_group = None
+    try:
+        from gege_hr.gege_hr.utils import shift_rotation
+
+        if shift_rotation.is_rotation_group(shift_name):
+            rotation_group = shift_name
+            si = frappe.db.get_value(
+                "VN Employee Shift Instance",
+                {"employee": employee, "work_date": day, "docstatus": 1, "vn_rotation_group": shift_name},
+                ["shift_type", "vn_rotation_source"],
+                as_dict=True,
+            )
+            resolved = si.shift_type if si else None
+            if si and si.vn_rotation_source == shift_rotation.SOURCE_HR:
+                shift_name = resolved
+            elif out_at is not None and (
+                picked := shift_rotation.shift_if_out_at(employee, shift_name, day, tz_utils.wall(out_at))
+            ):
+                shift_name = picked
+            elif resolved and resolved != shift_name:
+                shift_name = resolved
+            else:
+                shift_name = (
+                    shift_rotation.provisional_shift(
+                        shift_name, day, tz_utils.wall(at or tz_utils.now_in_portal())
+                    )
+                    or shift_name
+                )
+    except Exception:
+        frappe.log_error(title="_today_shift: rotation resolve failed")
     st = frappe.get_cached_doc("Shift Type", shift_name)
     start_time = getattr(st, "start_time", None)
     end_time = getattr(st, "end_time", None)
@@ -131,6 +186,8 @@ def _today_shift(employee: str, day: date) -> dict | None:
         "planned_start": tz_utils.wall(planned_start).isoformat(),
         "planned_end": tz_utils.wall(planned_end).isoformat(),
         "work_date": day.isoformat(),
+        # Ca xoay: tên nhóm (FE ghi "tự nhận theo giờ vào"); None với ca thường.
+        "rotation_group": rotation_group,
     }
 
 
@@ -711,6 +768,10 @@ def mobile_checkin(
     # _today_shift là ca HÔM NAY (kết thúc sáng mai) → so planned_end sai
     # ("về sớm 1414 phút"). Kiểm tra ca HÔM TRƯỚC nếu planned_end của nó
     # bao giờ hiện tại (phiên đang mở cần đóng).
+    # Ca xoay: lượt RA quyết định ca cuối (cặp vào–ra) → báo về sớm / giải
+    # trình theo ca đó, không theo ca tạm lúc vào (plans/plan-ca-xoay-hr.md).
+    if shift and shift.get("rotation_group") and str(log_type or "").upper() == "OUT":
+        shift = _today_shift(emp, day, out_at=server_now) or shift
     violation_shift = shift
     if shift and log_type and str(log_type).upper() == "OUT":
         try:
@@ -2357,6 +2418,40 @@ def _member_pending_lists(employee: str) -> dict:
     return out
 
 
+def _rotation_meta_one(employee: str, day, locked: bool = False) -> dict | None:
+    """Khối ca xoay của 1 ngày cho drawer (``None`` = ngày không thuộc ca xoay).
+
+    ``can_set`` = HR Manager / System Manager và kỳ chưa khoá (owner 01/12: chỉ
+    HR Manager được đổi ca đã tự nhận diện).
+    """
+    try:
+        from gege_hr.gege_hr.utils import shift_rotation
+
+        if not frappe.get_meta("VN Employee Shift Instance").has_field("vn_rotation_group"):
+            return None
+        si = frappe.db.get_value(
+            "VN Employee Shift Instance",
+            {"employee": employee, "work_date": day, "docstatus": 1, "vn_rotation_group": ["is", "set"]},
+            [
+                "shift_type",
+                "vn_rotation_group",
+                "vn_rotation_source",
+                "vn_rotation_review",
+                "vn_rotation_note",
+            ],
+            as_dict=True,
+        )
+        view = shift_rotation.rotation_view(si)
+        if view is None:
+            return None
+        roles = set(frappe.get_roles() or [])
+        view["can_set"] = bool(roles & {"HR Manager", "System Manager"}) and not locked
+        return view
+    except Exception:
+        frappe.log_error(title="team_member_day_detail: rotation meta failed")
+        return None
+
+
 @frappe.whitelist()
 def team_member_day_detail(employee: str | None = None, date_str: str | None = None) -> dict:
     """plans/team-today-desk-free.md §2.2 — chi tiết 1 member-day cho drawer.
@@ -2380,6 +2475,7 @@ def team_member_day_detail(employee: str | None = None, date_str: str | None = N
         **core,
         "employee": emp,
         "status": status,
+        "rotation": _rotation_meta_one(emp, day, locked=bool(core.get("locked"))),
         "shift": _shift_meta_one(emp, day),
         "leave_application": _leave_meta_one(emp, day),
         "checkout_miss": _checkout_miss_meta_one(emp, work_date=date_str or str(day)),

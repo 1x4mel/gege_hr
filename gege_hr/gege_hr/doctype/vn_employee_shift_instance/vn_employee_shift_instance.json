@@ -36,7 +36,12 @@
   {"fieldname": "max_checkout_time", "fieldtype": "Datetime", "label": "Max Checkout Time", "read_only": 1},
   {"fieldname": "review_break", "fieldtype": "Section Break", "label": "Review"},
   {"fieldname": "need_review", "default": "0", "fieldtype": "Check", "label": "Need Review", "read_only": 1},
-  {"fieldname": "review_reason", "fieldtype": "Small Text", "label": "Review Reason", "read_only": 1}
+  {"fieldname": "review_reason", "fieldtype": "Small Text", "label": "Review Reason", "read_only": 1},
+  {"fieldname": "rotation_break", "fieldtype": "Section Break", "label": "Ca xoay", "collapsible": 1},
+  {"fieldname": "vn_rotation_group", "fieldtype": "Link", "label": "Nhóm ca xoay", "options": "Shift Type", "read_only": 1, "description": "Phân ca gốc là ca xoay: ca thật của ngày được chọn theo giờ vào / vào–ra, hoặc do HR chốt."},
+  {"fieldname": "vn_rotation_source", "fieldtype": "Select", "label": "Nguồn xác định ca", "options": "\nTự động\nHR chốt", "read_only": 1},
+  {"fieldname": "vn_rotation_review", "fieldtype": "Check", "label": "Ca tự nhận cần HR xem", "default": "0", "read_only": 1},
+  {"fieldname": "vn_rotation_note", "fieldtype": "Small Text", "label": "Ghi chú ca xoay", "read_only": 1}
  ],
  "is_submittable": 1,
  "links": [
