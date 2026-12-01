@@ -44,9 +44,12 @@ class _FakeDB:
     def __init__(self):
         self.docs: dict[str, _FakeDoc] = {}
         self.ws_status: dict[str, str] = {}  # shift_instance → calculation_status
+        self.ws_punch: dict[str, dict] = {}  # shift_instance → {actual_checkin, actual_checkout}
 
-    def get_value(self, doctype, filters, field=None):
+    def get_value(self, doctype, filters, field=None, **kw):
         if doctype == "VN Attendance Work Session" and isinstance(filters, dict):
+            if isinstance(field, list):
+                return self.ws_punch.get(filters.get("shift_instance"))
             return self.ws_status.get(filters.get("shift_instance"))
         return None
 
@@ -160,3 +163,33 @@ def test_si_s7_undo_back_to_scheduled(shift):
     out = mod.set_shift_instance_status("SI-7", "Scheduled")
     assert out["status"] == "Scheduled"
     assert si.status == "Scheduled"
+
+
+def test_si_s6_day_with_punch_cannot_be_cancelled_or_skipped(shift):
+    """FIX 2026-12-01: SI.status ở "Scheduled" dù đã chấm — chặn theo lượt chấm thật."""
+    mod, _stub, db = shift
+    si = _FakeDoc("SI-6", "Scheduled")
+    db.docs["SI-6"] = si
+    db.ws_punch["SI-6"] = {"actual_checkin": "2026-12-01 08:31:00", "actual_checkout": None}
+    for target in ("Cancelled", "Skipped"):
+        with pytest.raises(Exception, match="đã có lượt chấm"):
+            mod.set_shift_instance_status("SI-6", target)
+    assert si.db_sets == []
+
+
+def test_si_s7_undo_allowed_even_with_punch(shift):
+    """Hoàn tác (→ Scheduled) luôn được, kể cả ngày có lượt chấm."""
+    mod, _stub, db = shift
+    si = _FakeDoc("SI-7", "Cancelled")
+    db.docs["SI-7"] = si
+    db.ws_punch["SI-7"] = {"actual_checkin": None, "actual_checkout": "2026-12-01 16:30:00"}
+    out = mod.set_shift_instance_status("SI-7", "Scheduled")
+    assert out["status"] == "Scheduled"
+
+
+def test_si_s8_empty_session_still_cancellable(shift):
+    mod, _stub, db = shift
+    si = _FakeDoc("SI-8", "Scheduled")
+    db.docs["SI-8"] = si
+    db.ws_punch["SI-8"] = {"actual_checkin": None, "actual_checkout": None}
+    assert mod.set_shift_instance_status("SI-8", "Cancelled")["status"] == "Cancelled"
