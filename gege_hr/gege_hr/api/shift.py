@@ -93,19 +93,23 @@ def my_schedule(
         if work_location_names
         else {}
     )
+    rotation_groups, resolved = _rotation_resolved_by_day(emp, assignments, start, end)
     day = start
     while day <= end:
         for a in assignments:
             a_start = getdate(a.start_date)
             a_end = getdate(a.end_date) if a.end_date else end
             if a_start <= day <= a_end:
-                st = frappe.get_cached_doc("Shift Type", a.shift_type)
+                # Ca xoay: ngày đã nhận diện / HR chốt → hiện ca thật thay tên nhóm.
+                st_name = resolved.get((a.shift_type, day.isoformat())) or a.shift_type
+                st = frappe.get_cached_doc("Shift Type", st_name)
                 planned_start, planned_end = tz_utils.planned_window(day, st.start_time, st.end_time)
                 wl = a.get("vn_work_location") or None
                 out.append(
                     {
                         "work_date": day.isoformat(),
-                        "shift_type": a.shift_type,
+                        "shift_type": st_name,
+                        "rotation_group": a.shift_type if a.shift_type in rotation_groups else None,
                         "start_time": str(st.start_time),
                         "end_time": str(st.end_time),
                         "is_overnight": tz_utils.is_overnight(st.start_time, st.end_time),
@@ -119,6 +123,31 @@ def my_schedule(
                 )
         day += timedelta(days=1)
     return out
+
+
+def _rotation_resolved_by_day(emp: str, assignments, start, end) -> tuple[set, dict]:
+    """Ca xoay: ``({nhóm}, {(nhóm, ngày ISO): ca thật})`` của các phân ca nhóm trong khoảng."""
+    from gege_hr.gege_hr.utils import shift_rotation
+
+    groups = {a.shift_type for a in assignments if shift_rotation.is_rotation_group(a.shift_type)}
+    if not groups:
+        return set(), {}
+    rows = frappe.db.get_all(
+        "VN Employee Shift Instance",
+        filters={
+            "employee": emp,
+            "docstatus": 1,
+            "vn_rotation_group": ["in", sorted(groups)],
+            "work_date": ["between", [start, end]],
+        },
+        fields=["work_date", "shift_type", "vn_rotation_group"],
+    )
+    resolved = {
+        (r.vn_rotation_group, str(r.work_date)[:10]): r.shift_type
+        for r in rows or []
+        if r.shift_type and r.shift_type != r.vn_rotation_group
+    }
+    return groups, resolved
 
 
 @frappe.whitelist()
@@ -1276,6 +1305,77 @@ def set_shift_instance_status(name: str, status: str) -> dict:
     return {"name": name, "status": status, "warning": warning}
 
 
+ROTATION_EDIT_ROLES = ["HR Manager", "System Manager"]
+
+
+def _rotation_instance(employee: str, day: date) -> str | None:
+    """Lịch ca ngày thuộc nhóm ca xoay của ``employee`` ngày ``day`` (sinh nếu chưa có)."""
+    filters = {"employee": employee, "work_date": day, "docstatus": 1, "vn_rotation_group": ["is", "set"]}
+    name = frappe.db.get_value("VN Employee Shift Instance", filters, "name")
+    if not name:
+        # Ngày xa hơn 14 ngày chưa có lịch ca → sinh trước để chốt sẵn.
+        _materialise_shift_instances(from_date=day, to_date=day, employee=employee)
+        name = frappe.db.get_value("VN Employee Shift Instance", filters, "name")
+    return name
+
+
+@frappe.whitelist()
+def set_rotation_shift(employee: str, date: str, shift_type: str | None = None) -> dict:
+    """HR Manager chốt ca của 1 ngày ca xoay (plans/plan-ca-xoay-hr.md).
+
+    ``shift_type`` = một ca trong nhóm → chốt (``vn_rotation_source`` = "HR chốt",
+    không tự đổi theo lượt chấm nữa); rỗng → trả về tự nhận theo lượt chấm.
+    Dùng được cho ngày đã qua (sửa ca tự nhận sai) và ngày tới (xếp trước).
+    Kỳ công đã khoá → từ chối. Tính lại phiên công ngay.
+    """
+    frappe.only_for(ROTATION_EDIT_ROLES)
+    from gege_hr.gege_hr.api import attendance as att_api
+    from gege_hr.gege_hr.utils import calc, shift_rotation
+
+    employee = emp_utils.emp_name(employee)
+    if not employee or not frappe.db.exists("Employee", employee):
+        frappe.throw(_("Nhân viên không tồn tại."))
+    if not date:
+        frappe.throw(_("Ngày là bắt buộc."))
+    day = getdate(date)
+    if att_api._is_date_locked(day.isoformat()):
+        frappe.throw(_("Ngày {0} thuộc kỳ công đã khoá — không đổi ca được.").format(day.isoformat()))
+    shift_type = (shift_type or "").strip() or None
+
+    si = _rotation_instance(employee, day)
+    if not si:
+        frappe.throw(_("Ngày {0} nhân viên không làm ca xoay.").format(day.isoformat()))
+    before = frappe.db.get_value(
+        "VN Employee Shift Instance", si, ["shift_type", "vn_rotation_source"], as_dict=True
+    )
+    shift_rotation.set_by_hr(si, shift_type)
+    ws = calc.persist_work_session(si, calculate_mode="recalculate")
+
+    after = frappe.db.get_value(
+        "VN Employee Shift Instance",
+        si,
+        [
+            "shift_type",
+            "vn_rotation_group",
+            "vn_rotation_source",
+            "vn_rotation_review",
+            "vn_rotation_note",
+        ],
+        as_dict=True,
+    )
+    _audit_schedule(
+        _("Ca xoay ngày {0} của {1}: {2}").format(
+            day.isoformat(), employee, shift_type or _("trả về tự nhận theo lượt chấm")
+        ),
+        reference_doctype="VN Employee Shift Instance",
+        reference_name=si,
+        employee=employee,
+        new_value={"before": dict(before or {}), "after": dict(after or {}), "work_session": ws},
+    )
+    _notify_schedule_updated(employee)
+    return {"shift_instance": si, "work_session": ws, "rotation": shift_rotation.rotation_view(after)}
+
+
 def generate_daily_shift_instances(*args, **kwargs) -> int:
     """Daily scheduler → materialise VN Employee Shift Instance rows.
 
@@ -1380,6 +1480,24 @@ def _ensure_shift_instance(assignment: dict, day: date) -> bool:
     if exists:
         return False
 
+    # Ca xoay: lịch ca ngày của phân ca nhóm có thể đã được đổi sang ca con
+    # (shift_type = Ca HR 1…) — vẫn là "đã có", không sinh thêm bản thứ hai.
+    from gege_hr.gege_hr.utils import shift_rotation
+
+    rotation_group = (
+        assignment.shift_type if shift_rotation.is_rotation_group(assignment.shift_type) else None
+    )
+    if rotation_group and frappe.db.exists(
+        "VN Employee Shift Instance",
+        {
+            "employee": assignment.employee,
+            "vn_rotation_group": rotation_group,
+            "work_date": day,
+            "docstatus": ["!=", 2],
+        },
+    ):
+        return False
+
     st = frappe.get_cached_doc("Shift Type", assignment.shift_type)
     if not st.start_time or not st.end_time:
         return False
@@ -1430,6 +1548,7 @@ def _ensure_shift_instance(assignment: dict, day: date) -> bool:
             "checkout_window_start": _frappe_dt(earliest_out),
             "checkout_window_end": _frappe_dt(latest_out),
             "max_checkout_time": _frappe_dt(max_checkout),
+            **({"vn_rotation_group": rotation_group} if rotation_group else {}),
         }
     )
     # Scheduler-driven generation (daily job) — no interactive user session, so

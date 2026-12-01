@@ -121,6 +121,9 @@ def _session_view(ws: dict) -> dict:
         "need_review": _truthy(ws.get("need_review")),
         "calc_error": (ws.get("calculation_status") or "") == "Error",
         "has_punch": bool(checkin or checkout),
+        # Ca xoay (plans/plan-ca-xoay-hr.md): "" = ca thường.
+        "rotation_source": ws.get("rotation_source") or "",
+        "rotation_review": _truthy(ws.get("rotation_review")),
     }
 
 
@@ -266,6 +269,9 @@ def build_day(
         "locked": bool(locked),
         "multi_session": len(punched) > 1,
         "need_review": any(s["need_review"] or s["calc_error"] for s in punched),
+        "shift_type": sv[0]["shift_type"] if sv else "",
+        "rotation_source": sv[0]["rotation_source"] if sv else "",
+        "rotation_review": any(s["rotation_review"] for s in sv),
         "worked_on_leave": status in (LEAVE_PAID, LEAVE_UNPAID) and leave_frac >= 1 and has_punch,
         "reasons": why,
     }

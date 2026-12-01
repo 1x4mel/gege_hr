@@ -83,6 +83,28 @@ shift_type_fields = [
         "options": "Theo ngưỡng giờ\nTheo phút",
         "default": "Theo ngưỡng giờ",
     },
+    # Ca xoay (plans/plan-ca-xoay-hr.md): một Shift Type "nhóm" liệt kê các ca
+    # thành viên; phân ca vào nhóm → mỗi ngày ca thật được chọn theo giờ vào
+    # (mốc tách) rồi chốt theo cặp vào–ra, hoặc do HR Manager chốt tay.
+    {
+        "fieldname": "vn_rotation_section",
+        "fieldtype": "Section Break",
+        "label": "Ca xoay",
+        "collapsible": 1,
+    },
+    {
+        "fieldname": "vn_rotation_members",
+        "fieldtype": "Small Text",
+        "label": "Các ca trong nhóm ca xoay",
+        "description": "Mỗi dòng một tên Shift Type. Để trống = ca thường (không xoay).",
+    },
+    {
+        "fieldname": "vn_rotation_cutoff",
+        "fieldtype": "Time",
+        "label": "Mốc tách ca theo giờ vào",
+        "description": "Chỉ dùng khi nhóm có đúng 2 ca: vào trước mốc = ca sớm, từ mốc trở đi = ca muộn. "
+        "Để trống = ca có giờ bắt đầu gần giờ vào nhất.",
+    },
 ]
 
 # --------------------------------------------------------------------------- #

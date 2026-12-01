@@ -913,6 +913,8 @@ def load_shift_instance(shift_instance_name: str) -> dict:
         "checkin_window_start": getattr(si, "checkin_window_start", None),
         "checkout_window_end": getattr(si, "checkout_window_end", None),
         "max_checkout_time": getattr(si, "max_checkout_time", None),
+        # Ca xoay: nhóm của lịch ca ngày (persist_work_session chọn ca thật trước khi tính).
+        "vn_rotation_group": getattr(si, "vn_rotation_group", None),
     }
 
 
@@ -1074,6 +1076,18 @@ def persist_work_session(shift_instance_name: str, calculate_mode: str = "realti
         "SELECT name FROM `tabVN Employee Shift Instance` WHERE name = %(name)s FOR UPDATE",
         {"name": shift_instance_name},
     )
+
+    # Ca xoay (plans/plan-ca-xoay-hr.md): chọn ca thật của ngày theo lượt chấm
+    # TRƯỚC khi tính — mọi đường chấm (app, máy công ty, admin nhập, tính lại)
+    # đều qua đây. Lỗi ở bước này không được chặn việc tính công.
+    if si.get("vn_rotation_group"):
+        try:
+            from gege_hr.gege_hr.utils import shift_rotation
+
+            if shift_rotation.apply_rotation(shift_instance_name):
+                si = load_shift_instance(shift_instance_name) or si
+        except Exception:
+            frappe.log_error(title=f"shift_rotation: apply failed {shift_instance_name}")
 
     # M10: don't filter on Employee Checkin.shift — HRMS only stamps that
     # column when the punch falls inside the Shift Type's own (narrow) margin,
