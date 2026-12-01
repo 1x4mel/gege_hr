@@ -93,7 +93,10 @@ def my_schedule(
         if work_location_names
         else {}
     )
+    from gege_hr.gege_hr.utils import shift_rotation
+
     rotation_groups, resolved = _rotation_resolved_by_day(emp, assignments, start, end)
+    pending_views: dict = {}
     day = start
     while day <= end:
         for a in assignments:
@@ -121,6 +124,17 @@ def my_schedule(
                         "work_location_name": loc_label_by_name.get(wl) if wl else None,
                     }
                 )
+                if st_name in rotation_groups:
+                    # Ca xoay chưa nhận diện: nhãn "Ca xoay HR (8h30 / 13h)", không giờ khung nhóm.
+                    pv = pending_views.setdefault(st_name, shift_rotation.pending_view(st_name))
+                    if pv:
+                        out[-1].update(
+                            {
+                                "shift_type_name": pv["label"],
+                                "rotation_options": pv["options"],
+                                "vn_shift_duration_hours": pv["hours"] or None,
+                            }
+                        )
         day += timedelta(days=1)
     return out
 
