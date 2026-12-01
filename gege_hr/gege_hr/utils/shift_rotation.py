@@ -217,6 +217,45 @@ def member_windows(members: list[str], work_date) -> list[dict]:
     return out
 
 
+def hour_label(value) -> str:
+    """``time`` / ``timedelta`` / "HH:MM[:SS]" → "8h30" / "13h" (nhãn ngắn trên lịch)."""
+    t = parse_cutoff(value)
+    if t is None:
+        return ""
+    return f"{t.hour}h{t.minute:02d}" if t.minute else f"{t.hour}h"
+
+
+def pending_view(group: str) -> dict | None:
+    """Ngày ca xoay CHƯA nhận diện (chưa chấm vào) → nhãn cho lịch.
+
+    ``{"label": "Ca xoay HR (8h30 / 13h)", "options": [{shift_type, start_time, end_time}],
+    "hours": 8.0}`` — lịch không hiện giờ bắt đầu của khung nhóm (8h30–21h) để nhân viên không
+    hiểu nhầm là phải vào 8h30; ``hours`` = độ dài một ca thành viên (không phải 12,5h của khung).
+    """
+    cfg = group_config(group)
+    if not cfg:
+        return None
+    frappe = _frappe()
+    options, hours = [], 0.0
+    for name in cfg["members"]:
+        try:
+            st = frappe.get_cached_doc("Shift Type", name)
+        except Exception:
+            continue
+        if not (getattr(st, "start_time", None) and getattr(st, "end_time", None)):
+            continue
+        options.append({"shift_type": name, "start_time": str(st.start_time), "end_time": str(st.end_time)})
+        if not hours:
+            try:
+                hours = float(getattr(st, "vn_shift_duration_hours", 0) or 0)
+            except (TypeError, ValueError):
+                hours = 0.0
+    if not options:
+        return None
+    starts = " / ".join(hour_label(o["start_time"]) for o in options)
+    return {"label": f"{group} ({starts})", "options": options, "hours": hours}
+
+
 def provisional_shift(group: str, work_date, at) -> str | None:
     """Ca tạm của nhóm ``group`` nếu chấm vào lúc ``at`` (cho màn chấm công)."""
     cfg = group_config(group)

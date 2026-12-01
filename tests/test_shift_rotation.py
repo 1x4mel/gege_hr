@@ -12,6 +12,7 @@ from gege_hr.gege_hr.utils.shift_rotation import (
     decide,
     deviation_minutes,
     first_in_last_out,
+    hour_label,
     parse_cutoff,
     parse_members,
     pick_by_checkin,
@@ -182,3 +183,17 @@ def test_first_in_last_out_no_in():
 def test_first_in_last_out_accepts_datetime_and_clock_tokens():
     logs = [{"time": at("08:30"), "log_type": "Clock In"}, {"time": at("16:31"), "log_type": "clock out"}]
     assert first_in_last_out(logs) == (at("08:30"), at("16:31"))
+
+
+@pytest.mark.parametrize(
+    "raw, want",
+    [
+        (timedelta(hours=8, minutes=30), "8h30"),
+        (timedelta(hours=13), "13h"),
+        ("08:30:00", "8h30"),
+        ("21:00", "21h"),
+        (None, ""),
+    ],
+)
+def test_hour_label(raw, want):
+    assert hour_label(raw) == want
