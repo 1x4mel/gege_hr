@@ -61,8 +61,9 @@ HEARTBEATS: dict[str, dict] = {
     "payroll.auto_close_payroll": {
         "label": "Tự đóng kỳ lương (ngày 1, 07:30)",
         "path": "gege_hr.gege_hr.api.payroll.auto_close_payroll",
-        "max_minutes": 32 * 60,  # monthly cadence — red only if a MONTH passes
-        "monthly": True,
+        # Chạy 07:30 mỗi ngày và ghi heartbeat mỗi lần chạy xong (kể cả khi kỳ
+        # lương còn vướng) → quá 32h không có nhịp = scheduler / job chết thật.
+        "max_minutes": 32 * 60,
     },
 }
 
@@ -270,9 +271,14 @@ def alert_if_unhealthy() -> dict:
     if frappe is None:
         return {"alerted": 0}
     snapshot = check_health()
-    overdue = [j for j in snapshot["jobs"] if j["status"] == "red"]
-    if not overdue:
+    red = [j for j in snapshot["jobs"] if j["status"] == "red"]
+    if not red:
         return {"alerted": 0, "jobs": len(snapshot["jobs"])}
+    # FIX 2026-12-01: mỗi job đỏ chỉ báo 1 lần/ngày (trước đây mỗi 10 phút →
+    # 144 thông báo/ngày/người cho cùng một sự cố).
+    overdue = [j for j in red if not _alerted_today(j["job_key"])]
+    if not overdue:
+        return {"alerted": 0, "suppressed": len(red), "jobs": len(snapshot["jobs"])}
     lines = [
         f"• {j['label']} ({j['job_key']}): lần chạy cuối {j['last_run'] or 'KHÔNG BAO GIỜ'}" for j in overdue
     ]
@@ -282,6 +288,8 @@ def alert_if_unhealthy() -> dict:
         + "\nKiểm tra /hr/admin/health và Scheduled Job Type."
     )
     _notify_users(_hr_manager_users(), "[GeGe HR] Scheduler quá hạn", message)
+    for j in overdue:
+        _mark_alerted_today(j["job_key"])
     try:
         frappe.log_error(
             title="scheduler health: overdue jobs",
@@ -290,6 +298,27 @@ def alert_if_unhealthy() -> dict:
     except Exception:
         pass
     return {"alerted": len(overdue)}
+
+
+ALERT_DAY_PREFIX = "gege_hr:hb_alerted:"
+
+
+def _alerted_today(job_key: str) -> bool:
+    """Đã báo job này hôm nay chưa (cache; mất cache thì báo lại — chấp nhận được)."""
+    try:
+        v = frappe.cache().get(ALERT_DAY_PREFIX + job_key)
+        if isinstance(v, bytes):
+            v = v.decode()
+        return v == _now().strftime("%Y-%m-%d")
+    except Exception:
+        return False
+
+
+def _mark_alerted_today(job_key: str) -> None:
+    try:
+        frappe.cache().set(ALERT_DAY_PREFIX + job_key, _now().strftime("%Y-%m-%d"))
+    except Exception:
+        pass
 
 
 def ack_alert(job_key: str, user: str | None = None) -> bool:

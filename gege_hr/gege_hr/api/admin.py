@@ -28,6 +28,7 @@ live here rather than in ``utils/`` because they only make sense behind a
 from __future__ import annotations
 
 import json
+import traceback
 from datetime import timedelta
 
 import frappe
@@ -198,6 +199,10 @@ PORTAL_SETTING_FIELDS = [
     "enable_forum_qr_login",
     "enable_forum_password_login",
     "forum_url",
+    # Đăng nhập Gege Chatwoot bằng tài khoản HR (plans/plan-chatwoot-hr-login.md).
+    "enable_chatwoot_qr_login",
+    "enable_chatwoot_password_login",
+    "chatwoot_url",
     # Đăng nhập chính Gege HR bằng QR ở trang đăng nhập (plans/plan-hr-login-qr.md).
     "enable_hr_qr_login",
     # Đăng nhập app Gege VPN bằng tài khoản HR (plans/plan-vpn-hr-login.md). Khoá ``vpn_hub_key`` (Password)
@@ -2936,6 +2941,64 @@ def check_schedule_conflicts(
     return out
 
 
+def _portal_today():
+    try:
+        from gege_hr.gege_hr.utils import tz as tz_utils
+
+        return tz_utils.now_in_portal().date()
+    except Exception:
+        from datetime import date as _date
+
+        return _date.today()
+
+
+def _replaceable_day_instances(employee: str, day) -> list[dict]:
+    """Lịch ca ngày còn hiệu lực của ``employee`` ngày ``day`` (sẽ bị thay khi
+    "Đổi ca ngày này"), kèm phiên công trống của chúng.
+
+    Ngày đã có lượt chấm → từ chối: đổi ca ngày đã chấm phải tính lại công và
+    chấm công (nhân viên ca xoay: HR chốt ca trong drawer ngày ở Chấm công team).
+    """
+    rows = frappe.db.get_all(
+        "VN Employee Shift Instance",
+        filters={"employee": employee, "work_date": day, "docstatus": 1},
+        fields=["name", "status"],
+    )
+    live = []
+    for r in rows or []:
+        if r.get("status") in ("Cancelled", "Skipped"):
+            continue
+        sessions = [
+            w
+            for w in frappe.db.get_all(
+                "VN Attendance Work Session",
+                filters={"shift_instance": r.get("name")},
+                fields=["name", "docstatus", "actual_checkin", "actual_checkout"],
+            )
+            or []
+            if int(w.get("docstatus") or 0) < 2
+        ]
+        if any(w.get("actual_checkin") or w.get("actual_checkout") for w in sessions):
+            frappe.throw(
+                _(
+                    "Ngày {0} đã có lượt chấm công — không đổi ca được bằng nút này. "
+                    "Nhân viên ca xoay: chốt ca trong chi tiết ngày ở Chấm công team."
+                ).format(day)
+            )
+        live.append({"name": r.get("name"), "work_sessions": [w.get("name") for w in sessions]})
+    return live
+
+
+def _cancel_day_instances(instances: list[dict]) -> None:
+    """Huỷ lịch ca ngày + phiên công trống đi kèm (cùng cách đổi ca tay 05/10)."""
+    for r in instances:
+        for ws in r.get("work_sessions") or []:
+            frappe.db.set_value("VN Attendance Work Session", ws, "docstatus", 2, update_modified=False)
+        doc = frappe.get_doc("VN Employee Shift Instance", r["name"])
+        doc.flags.ignore_permissions = True
+        doc.cancel()
+
+
 @frappe.whitelist()
 def override_day_shift_assignment(
     employee: str,
@@ -2966,6 +3029,15 @@ def override_day_shift_assignment(
         frappe.throw(_("Ngày là bắt buộc."))
     day = getdate(date)
     wl = (work_location or "").strip() if work_location else ""
+    # FIX 2026-12-01: lịch ca ngày (SI) đã sinh sẵn 14 ngày — trước đây đổi ca
+    # chỉ cắt/tạo phân ca, SI cũ giữ nguyên và SI mới bị _check_overlap chặn
+    # → nút "Đổi ca ngày này" không có tác dụng. Giờ thay SI của ngày đó;
+    # ngày đã có lượt chấm thì từ chối (kiểm TRƯỚC khi đổi gì).
+    stale_instances = _replaceable_day_instances(employee, day)
+    # Huỷ SI cũ TRƯỚC mọi thay đổi phân ca: phân ca gốc còn SI đã submit trỏ về
+    # (source_shift_assignment) thì không huỷ được; create_shift_assignment sinh
+    # SI ngày ≤ hôm nay ngay → SI cũ còn là trùng giờ.
+    _cancel_day_instances(stale_instances)
 
     # Lazy import — some stub harnesses ship frappe.utils without add_days.
     from frappe.utils import add_days
@@ -2983,7 +3055,6 @@ def override_day_shift_assignment(
     adjusted: list[str] = []
     cancelled: list[str] = []
     orig = covering[0] if covering else None
-    cancelled_orig = False
     if orig is not None:
         doc = frappe.get_doc("Shift Assignment", orig.name)
         if day > getdate(orig.start_date):
@@ -2994,11 +3065,15 @@ def override_day_shift_assignment(
         else:
             # day == start → no head part: cancel the original outright.
             _assert_shift_assignment_cancel_safe(doc)
+            # SI các ngày SAU vẫn trỏ về phân ca gốc (đúng ca, phân ca phần sau
+            # nhận lại) — không để chúng chặn việc huỷ.
+            doc.flags.ignore_links = True
             doc.cancel()
             cancelled.append(orig.name)
-            cancelled_orig = True
         orig_end = getattr(orig, "end_date", None)
-        if not cancelled_orig and (not orig_end or day < getdate(orig_end)):
+        # FIX 2026-12-01: tạo lại phần sau ngày đổi kể cả khi phân ca gốc bị huỷ
+        # (ngày đổi = ngày bắt đầu) — trước đây phần còn lại mất luôn.
+        if not orig_end or day < getdate(orig_end):
             tail = create_shift_assignment(
                 employee=employee,
                 shift_type=orig.shift_type,
@@ -3014,6 +3089,14 @@ def override_day_shift_assignment(
         work_location=wl or None,
     )
     created.append(one_day.get("name") if isinstance(one_day, dict) else one_day)
+    if stale_instances and day > _portal_today():
+        # Ngày tương lai: create_shift_assignment chỉ sinh SI tới hôm nay.
+        try:
+            from gege_hr.gege_hr.api.shift import _materialise_shift_instances
+
+            _materialise_shift_instances(from_date=day, to_date=day, employee=employee)
+        except Exception:
+            frappe.log_error(title="override_day_shift_assignment: materialise day failed")
 
     _audit_admin(
         _("Đổi ca ngày {0} của {1} sang {2}").format(day, employee, shift_type),
@@ -3027,6 +3110,7 @@ def override_day_shift_assignment(
             "adjusted": adjusted,
             "cancelled": cancelled,
             "created": created,
+            "replaced_instances": [r.get("name") for r in stale_instances],
         },
     )
     _notify_schedule_updated_admin(employee)
@@ -3744,7 +3828,9 @@ def _sync_recalc_after_checkin(docname: str, employee: str) -> None:
 
 
 # Ticket states a manual OUT still waives — mirrors the approved-CR sync in
-# approval.py. Waived is already done; Closed is terminal (state machine).
+# approval.py. Waived is already done. Closed is terminal EXCEPT when the
+# engine closed it (calc._auto_resolve_checkout_miss: no ``resolved_by``) —
+# that only means "a real OUT now exists", which is exactly the manual OUT.
 _MANUAL_OUT_WAIVABLE = ("Pending", "Explained", "Penalised")
 
 
@@ -3812,25 +3898,63 @@ def _waive_checkout_miss_for_manual_out(employee: str, out_log: str, time_out) -
     nhân viên → miễn ticket "Quên chấm ra" của ca đó (Waived + miễn phạt,
     bảng công tháng không đếm nữa) — cùng cách duyệt CR ở approval.py.
 
+    Ghi thẳng ticket (không qua ``checkout_miss._resolve_one`` / ``doc.save``):
+    quyền HR đã kiểm ở đầu ``admin_custom_checkin``, còn Workflow của
+    VN Checkout Miss lại kiểm quyền đọc theo User Permission — tài khoản HR có
+    User Permission "Employee = chính mình" bị chặn với ticket người khác
+    (13/11/2026: sửa giờ ra cho Vũ Nam Phương, ticket không được miễn).
+
+    Ticket do engine tự đóng (Closed, chưa ai xử lý) cũng được miễn: lần sửa
+    trước có thể đã để recalc đóng nó trước khi kịp miễn.
+
     Gọi SAU khi punch đã commit và TRƯỚC recalc: recalc tự đóng ticket
-    Pending/Explained thành Closed (trạng thái cuối, không miễn được nữa).
-    Best-effort — lỗi (kể cả kỳ lương đã khoá) không làm hỏng lần sửa giờ.
-    Returns the waived ticket name, or ``None``.
+    Pending/Explained thành Closed. Best-effort — lỗi (kể cả kỳ lương đã khoá)
+    không làm hỏng lần sửa giờ. Returns the waived ticket name, or ``None``.
     """
     try:
+        from frappe.utils import now
+
         from gege_hr.gege_hr.api import checkout_miss as cm_api
 
         name = _checkout_miss_for_out_log(employee, out_log)
         if not name:
             return None
-        status = (frappe.db.get_value("VN Checkout Miss", name, "status") or "").strip()
-        if status not in _MANUAL_OUT_WAIVABLE:
-            return None
-        cm_api._resolve_one(
+        t = frappe.db.get_value(
+            "VN Checkout Miss",
             name,
-            "waive",
-            _("Tự động miễn: HR/Admin sửa giờ ra thủ công ({0}).").format(time_out),
-            None,
+            ["status", "resolved_by", "employee", "work_date", "company"],
+            as_dict=True,
+        )
+        if not t:
+            return None
+        status = (t.get("status") or "").strip()
+        engine_closed = status == "Closed" and not t.get("resolved_by")
+        if status not in _MANUAL_OUT_WAIVABLE and not engine_closed:
+            return None
+        if cm_api._payroll_state_for(t) == "locked":
+            return None  # kỳ lương đã phát phiếu — xử lý qua VN Payroll Adjustment
+        note = _("Tự động miễn: HR/Admin sửa giờ ra thủ công ({0}).").format(time_out)
+        frappe.db.set_value(
+            "VN Checkout Miss",
+            name,
+            {
+                "status": "Waived",
+                "penalty_waived": 1,
+                "resolved_by": getattr(getattr(frappe, "session", None), "user", None) or "Administrator",
+                "resolved_on": now(),
+                "note": note,
+            },
+        )
+        audit_api.log(
+            "Checkout Miss Resolve",
+            company=t.get("company"),
+            employee=t.get("employee") or employee,
+            work_date=t.get("work_date"),
+            reference_doctype="VN Checkout Miss",
+            reference_name=name,
+            description=f"waive ticket {name} — {note}",
+            old_value=status,
+            new_value="Waived",
         )
         frappe.db.commit()
         return name
@@ -3842,7 +3966,7 @@ def _waive_checkout_miss_for_manual_out(employee: str, out_log: str, time_out) -
             pass
         frappe.log_error(
             title="admin_custom_checkin: waive checkout miss failed",
-            message=f"checkin={out_log} employee={employee}",
+            message=f"checkin={out_log} employee={employee}\n{traceback.format_exc()}",
         )
         return None
 

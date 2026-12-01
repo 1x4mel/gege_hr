@@ -58,6 +58,7 @@ class _RecDoc:
         self.name = (payload.get("name") if isinstance(payload, dict) else None) or name or "NEW-0001"
         self._db = db
         self._doctype = doctype
+        self.flags = types.SimpleNamespace()
         self.inserted = self.saved = self.submitted = self.cancelled = False
 
     def _write_back(self):
@@ -97,6 +98,10 @@ class _FakeDB2:
         self.settings = {}  # (setting, key) -> value
         self.exists_set = set()
         self.calls = []
+        self.set_calls = []
+
+    def set_value(self, doctype, name, field, value=None, **kw):
+        self.set_calls.append((doctype, name, field, value))
 
     def _eq_and_excl(self, kw):
         filters = kw.get("filters")
@@ -713,15 +718,67 @@ def test_override_day_middle(admin, backfill_recorder):
 
 
 def test_override_day_at_start_cancels_original(admin, backfill_recorder):
-    """B17: day == start → no head; original cancelled, only the 1-day remains."""
+    """B17: day == start → no head; original cancelled; the REST (day+1 → end) is
+    re-created as a tail (FIX 2026-12-01 — it used to vanish with the original)."""
     mod, stub, db = admin.mod, admin.stub, admin.db
     doc = _seed_override(db, stub)
     day = datetime.date.fromisoformat(_future(-10))  # == SA-1 start
     res = mod.override_day_shift_assignment("E-1", day.isoformat(), "Evening")
     assert res["cancelled"] == ["SA-1"] and res["adjusted"] == []
     assert doc.cancelled and doc.docstatus == 2
-    assert len(res["created"]) == 1  # no tail (whole original was cancelled)
+    # later days' SIs still link the original → must not block the cancel
+    assert doc.flags.ignore_links is True
+    assert len(res["created"]) == 2  # tail (Day, day+1 → end) + 1-day (Evening)
+    created_docs = [d for d in stub.created if getattr(d, "doctype", None) == "Shift Assignment"]
+    tail = created_docs[0]
+    assert tail.shift_type == "Day"
+    assert str(tail.start_date) == str(day + datetime.timedelta(days=1))
     assert db.rows["Shift Assignment"][0]["docstatus"] == 2  # write-back
+
+
+def _seed_day_instance(db, stub, day, *, punched=False):
+    db.rows["VN Employee Shift Instance"] = [
+        {"name": "SI-1", "employee": "E-1", "work_date": day, "docstatus": 1, "status": "Scheduled"}
+    ]
+    db.rows["VN Attendance Work Session"] = [
+        {
+            "name": "WS-1",
+            "shift_instance": "SI-1",
+            "docstatus": 0,
+            "actual_checkin": "2026-12-05 08:31:00" if punched else None,
+            "actual_checkout": None,
+        }
+    ]
+    si = _RecDoc({"name": "SI-1", "docstatus": 1}, db=db, doctype="VN Employee Shift Instance")
+    stub._doc_map[("VN Employee Shift Instance", "SI-1")] = si
+    return si
+
+
+def test_override_day_replaces_existing_day_instance(admin, backfill_recorder):
+    """FIX 2026-12-01: the day's materialised SI is cancelled (+ its empty WS) so
+    the new 1-day shift's SI can exist — before, the old SI silently stayed."""
+    mod, stub, db = admin.mod, admin.stub, admin.db
+    _seed_override(db, stub)
+    day = datetime.date.fromisoformat(_future(3))
+    si = _seed_day_instance(db, stub, day)
+    res = mod.override_day_shift_assignment("E-1", day.isoformat(), "Evening")
+    assert si.cancelled and si.flags.ignore_permissions is True
+    assert ("VN Attendance Work Session", "WS-1", "docstatus", 2) in db.set_calls
+    assert len(res["created"]) == 2
+    # future day → the new shift's SI is materialised right away for that day
+    assert {"from_date": day, "to_date": day, "employee": "E-1"} in backfill_recorder
+
+
+def test_override_day_refuses_day_with_punches(admin, backfill_recorder):
+    """A day that already has punches is refused BEFORE anything changes."""
+    mod, stub, db = admin.mod, admin.stub, admin.db
+    doc = _seed_override(db, stub)
+    day = datetime.date.fromisoformat(_future(3))
+    si = _seed_day_instance(db, stub, day, punched=True)
+    with pytest.raises(Exception, match="đã có lượt chấm"):
+        mod.override_day_shift_assignment("E-1", day.isoformat(), "Evening")
+    assert not si.cancelled and not doc.saved and not doc.cancelled
+    assert not [d for d in stub.created if getattr(d, "doctype", None) == "Shift Assignment"]
 
 
 def test_override_day_at_end_keeps_head(admin, backfill_recorder):
@@ -837,8 +894,48 @@ def test_c1_team_schedule_line_manager_scope(shift):
     mod, stub, db = shift.mod, shift.stub, shift.db
     stub._roles = {"Line Manager"}
     _seed_team(db, stub)
-    rows = mod.team_schedule()
-    assert {r["name"] for r in rows} == {"E-2", "E-3"}  # E-9 excluded
+    res = mod.team_schedule()
+    # FIX 2026-12-01: hợp đồng SPA {from_date, to_date, members} (list trần làm trang 0 NV)
+    assert set(res) == {"from_date", "to_date", "members"}
+    assert {r["name"] for r in res["members"]} == {"E-2", "E-3"}  # E-9 excluded
+
+
+def test_team_schedule_attaches_instance_and_label(shift, monkeypatch):
+    """FIX 2026-12-01: mỗi ca có shift_type_name + name/status của lịch ca ngày
+    (nút Huỷ / Hoàn tác trên /hr/team/schedule cần hai trường này)."""
+    mod, stub, db = shift.mod, shift.stub, shift.db
+    stub._roles = {"Line Manager"}
+    _seed_team(db, stub)
+    monkeypatch.setattr(
+        mod,
+        "my_schedule",
+        lambda employee=None, from_date=None, to_date=None: [
+            {"work_date": "2026-12-02", "shift_type": "Day"},
+            {"work_date": "2026-12-03", "shift_type": "Day"},
+        ],
+    )
+    db.rows["VN Employee Shift Instance"] = [
+        {"name": "SI-9", "employee": "E-2", "work_date": "2026-12-02", "status": "Scheduled", "docstatus": 1},
+        {
+            "name": "SI-10",
+            "employee": "E-3",
+            "work_date": "2026-12-02",
+            "status": "Scheduled",
+            "docstatus": 1,
+        },
+    ]
+    db.rows["VN Attendance Work Session"] = [
+        {"shift_instance": "SI-9", "docstatus": 0, "actual_checkin": "2026-12-02 08:31:00"},
+        {"shift_instance": "SI-10", "docstatus": 0, "actual_checkin": None, "actual_checkout": None},
+    ]
+    res = mod.team_schedule("2026-12-02", "2026-12-03")
+    e2 = next(m for m in res["members"] if m["name"] == "E-2")
+    d2, d3 = e2["shifts"]
+    assert d2["shift_type_name"] == "Day" and d2["name"] == "SI-9" and d2["status"] == "Scheduled"
+    assert d2["has_punch"] is True  # ngày đã chấm → FE ẩn nút Huỷ
+    assert d3["shift_type_name"] == "Day" and "name" not in d3
+    e3 = next(m for m in res["members"] if m["name"] == "E-3")
+    assert e3["shifts"][0]["has_punch"] is False
 
 
 def test_c2_team_schedule_plain_employee_denied(shift):
@@ -853,7 +950,7 @@ def test_c3_team_schedule_hr_company_scope(shift):
     mod, stub, db = shift.mod, shift.stub, shift.db
     stub._roles = {"HR Manager"}
     _seed_team(db, stub)
-    rows = mod.team_schedule()
+    rows = mod.team_schedule()["members"]
     assert "E-9" in {r["name"] for r in rows}
 
 
@@ -1278,3 +1375,24 @@ def test_c22_ics_token_gate(shift):
     out = mod.team_schedule_ics(employee="E-2", token=mod._schedule_ics_token("E-2"))
     assert out.startswith("BEGIN:VCALENDAR")
     assert "SUMMARY:Day" in out and out.endswith("END:VCALENDAR")
+
+
+def test_hr_intern_team_schedule_read_only(shift):
+    """HR thực tập (24/11/2026): xem lịch toàn công ty, mọi cờ thao tác tắt."""
+    mod, stub, db = shift.mod, shift.stub, shift.db
+    stub._roles = {"Employee", "HR Intern"}
+    _seed_team(db, stub)
+    ctx = mod.team_schedule_context()
+    assert ctx["scope"]["mode"] == "company"
+    for key in ("assign", "override_day", "end", "amend", "approve_requests", "bulk"):
+        assert ctx["can"][key] is False, key
+    grid = mod.team_schedule_grid("2026-09-10", "2026-09-16")
+    assert grid["members"]
+    cells = [c for m in grid["members"] for c in (m.get("days") or [])]
+    assert cells
+    for cell in cells:
+        can = cell.get("can") or {}
+        assert not any(v for k, v in can.items() if k != "view_detail"), can
+    # legacy team_schedule (SPA hiện dùng) đọc được lịch người khác
+    assert mod.team_schedule()["members"] is not None
+    assert mod._is_schedule_readonly({"HR Intern", "Line Manager"}) is False

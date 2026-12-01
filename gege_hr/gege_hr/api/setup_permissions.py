@@ -41,6 +41,7 @@ from frappe import _
 
 HR_MANAGER = "HR Manager"
 HR_USER = "HR User"
+HR_INTERN = "HR Intern"  # = utils.approval.HR_INTERN_ROLE
 EMPLOYEE = "Employee"
 
 # DocType-level grants at permlevel 0. Only the ptypes each flow truly needs —
@@ -128,7 +129,8 @@ PERMISSION_MATRIX: dict[str, dict[str, dict[str, int]]] = {
     "Shift Assignment": {
         # create_shift_assignment (create + submit), end_shift_assignment
         # (write + cancel), list_shift_assignments (read).
-        HR_MANAGER: {"read": 1, "write": 1, "create": 1, "submit": 1, "cancel": 1},
+        # delete: delete_shift_assignment (admin.py) — HRMS chuẩn có sẵn.
+        HR_MANAGER: {"read": 1, "write": 1, "create": 1, "submit": 1, "cancel": 1, "delete": 1},
     },
     # --- Leave (core Frappe HR) — leave.py self-service + HR approval --------
     # HR Manager also gets ``share`` so the unified-inbox approval flow can grant
@@ -152,6 +154,9 @@ PERMISSION_MATRIX: dict[str, dict[str, dict[str, int]]] = {
         },
         HR_USER: {"read": 1},
         "Line Manager": {"read": 1},
+        # HR thực tập (utils/approval.HR_INTERN_ROLE): duyệt =
+        # status Approved/Rejected + submit (tạo Leave Ledger). Không create/cancel.
+        HR_INTERN: {"read": 1, "write": 1, "submit": 1},
     },
     # --- Mobile / device check-in (core Frappe) — attendance.py -------------
     "Employee Checkin": {
@@ -229,23 +234,37 @@ PERMISSION_MATRIX: dict[str, dict[str, dict[str, int]]] = {
         HR_USER: {"read": 1},
     },
     "Attendance": {  # team_attendance / team_daily_status reads Attendance rows
-        HR_MANAGER: {"read": 1},
+        # write/create/submit/cancel: mark_attendance_bulk, attendance_sync
+        # generate/backfill chạy dưới phiên HR (insert + submit).
+        HR_MANAGER: {"read": 1, "write": 1, "create": 1, "submit": 1, "cancel": 1, "report": 1},
         HR_USER: {"read": 1},
         "Line Manager": {"read": 1},
     },
     # --- Report engine (api/reports.py → frappe.desk.query_report.run) ---------
     # query_report.run gates on frappe.has_permission(ref_doctype, "report").
-    # B0 survey (2026-08-29): standard DocPerm already grants report=1 to both
-    # HR roles on Attendance, Employee, Leave Application, Leave Ledger Entry,
-    # Expense Claim, Appraisal and Staffing Plan — those are NOT repeated here.
-    # Only the three ref_doctypes below were missing it on this site.
+    # B0 survey (2026-08-29) assumed the standard DocPerm report=1 survives —
+    # it does NOT once this matrix writes a Custom DocPerm for the doctype
+    # (13/11/2026: Attendance / Employee / Expense Claim reports were blocked).
+    # Every doctype listed here must carry ``report`` itself.
+    #
+    # Custom DocPerm THAY THẾ toàn bộ DocPerm chuẩn của doctype (Frappe
+    # Meta.set_custom_permissions) — không gộp. Một dòng chỉ có {"report": 1}
+    # vì vậy xoá luôn quyền read/write chuẩn của role đó. Với doctype có
+    # Workflow, doc.save(ignore_permissions=True) vẫn gọi get_transitions() →
+    # check_permission("read") → PermissionError. 13/11/2026: HR Manager sửa giờ
+    # ra cho nhân viên, bước tự miễn phiếu "Quên chấm ra" hỏng vì lý do này →
+    # phiếu bị đóng kèm phạt, giao diện vẫn báo thiếu chấm ra.
+    # Ở đây ghi lại đúng quyền chuẩn của role + report.
     "VN Monthly Attendance Period": {  # VN Chấm công theo nhân viên (Script Report)
-        HR_MANAGER: {"report": 1},
-        HR_USER: {"report": 1},
+        HR_MANAGER: {"read": 1, "write": 1, "create": 1, "delete": 1, "report": 1},
+        HR_USER: {"read": 1, "write": 1, "create": 1, "report": 1},
     },
     "VN Checkout Miss": {  # VN Checkout Miss by Employee (deskfree-complete B4)
-        HR_MANAGER: {"report": 1},
-        HR_USER: {"report": 1},
+        HR_MANAGER: {"read": 1, "write": 1, "create": 1, "delete": 1, "report": 1},
+        HR_USER: {"read": 1, "report": 1},
+        "Payroll Manager": {"read": 1, "write": 1, "create": 1, "delete": 1},
+        # Nhân viên xem phiếu của mình (bị giới hạn bởi User Permission).
+        EMPLOYEE: {"read": 1},
     },
     "Employee Advance": {  # Employee Advance Summary (HRMS) — no standard grant
         HR_MANAGER: {"read": 1, "report": 1},
@@ -290,7 +309,7 @@ PERMISSION_MATRIX: dict[str, dict[str, dict[str, int]]] = {
         HR_MANAGER: {"read": 1, "write": 1, "create": 1, "submit": 1, "cancel": 1},
     },
     "Leave Period": {
-        HR_MANAGER: {"read": 1, "write": 1, "create": 1},
+        HR_MANAGER: {"read": 1, "write": 1, "create": 1, "delete": 1},  # delete_leave_period
     },
     "Leave Policy": {
         # Full docstatus lifecycle (plan leave-policy-frontend-crud): without
@@ -330,6 +349,10 @@ PERMISSION_MATRIX: dict[str, dict[str, dict[str, int]]] = {
     # Attendance Correction or Overtime request.
     "VN Salary Advance Request": {
         HR_MANAGER: {"read": 1, "write": 1, "create": 1, "delete": 1, "submit": 1, "cancel": 1, "amend": 1},
+        # Nhân viên tự gửi/sửa/huỷ đơn (advance.py). Không có dòng này Workflow
+        # chặn send_for_approval → đơn kẹt Draft âm thầm. Phạm vi "đơn của mình"
+        # do User Permission Employee = chính mình (giống Correction/Overtime).
+        EMPLOYEE: {"read": 1, "write": 1, "create": 1},
     },
     "VN Attendance Correction Request": {
         HR_MANAGER: {"read": 1, "write": 1, "create": 1, "submit": 1, "cancel": 1},
@@ -343,6 +366,8 @@ PERMISSION_MATRIX: dict[str, dict[str, dict[str, int]]] = {
     "VN Overtime Request": {
         HR_MANAGER: {"read": 1, "write": 1, "create": 1, "submit": 1, "cancel": 1},
         HR_USER: {"read": 1},
+        # HR thực tập: đổi workflow_state ở bước HR (duyệt / từ chối / trả lại).
+        HR_INTERN: {"read": 1, "write": 1},
         # Employee self-service: create / write (read) on their own OT requests.
         # Ownership is enforced at the app layer (overtime._assert_own) — every
         # employee is scoped to their own docs; HR can grant/revoke this from the
@@ -366,7 +391,7 @@ PERMISSION_MATRIX: dict[str, dict[str, dict[str, int]]] = {
     },
     # --- Expense / grievance / travel / onboarding (manager approve + HR admin) -
     "Expense Claim": {  # HRMS — expense.approve_expense_claim / reject
-        HR_MANAGER: {"read": 1, "write": 1, "create": 1, "submit": 1, "cancel": 1},
+        HR_MANAGER: {"read": 1, "write": 1, "create": 1, "submit": 1, "cancel": 1, "report": 1},
         EMPLOYEE: {"read": 1, "write": 1, "create": 1},
     },
     "Employee Grievance": {  # HRMS — employee_services.resolve_grievance
@@ -392,10 +417,24 @@ PERMISSION_MATRIX: dict[str, dict[str, dict[str, int]]] = {
     },
     # --- Employee master: HR admin edit (admin.save_employee) ------------------
     "Employee": {
-        HR_MANAGER: {"read": 1, "write": 1, "create": 1, "delete": 1},
+        HR_MANAGER: {"read": 1, "write": 1, "create": 1, "delete": 1, "report": 1},
         HR_USER: {"read": 1},
         EMPLOYEE: {"read": 1},
     },
+}
+
+# Quyền mức trường (permlevel > 0). Custom DocPerm thay thế cả các dòng
+# permlevel > 0 chuẩn → phải ghi lại, nếu không trường permlevel 1 (vd
+# ``approval_status`` của Expense Claim, ``status`` của Leave Application) bị
+# âm thầm trả về giá trị cũ khi lưu không bỏ qua quyền.
+FIELD_LEVEL_MATRIX: dict[str, dict[str, dict[int, dict[str, int]]]] = {
+    "Expense Claim": {HR_MANAGER: {1: {"read": 1, "write": 1}}, EMPLOYEE: {1: {"read": 1}}},
+    "Leave Application": {
+        HR_MANAGER: {1: {"read": 1, "write": 1}},
+        EMPLOYEE: {1: {"read": 1}},
+        HR_INTERN: {1: {"read": 1, "write": 1}},  # trường status (Approved/Rejected)
+    },
+    "Employee Checkin": {HR_MANAGER: {1: {"read": 1, "write": 1}}, EMPLOYEE: {1: {"read": 1}}},
 }
 
 # The portal roles a full-access test account should hold. Provisioning a test
@@ -421,12 +460,14 @@ def _ensure_role(role: str) -> None:
             frappe.db.rollback()
 
 
-def _upsert_perm(doctype: str, role: str, ptypes: dict[str, int]) -> None:
+def _upsert_perm(doctype: str, role: str, ptypes: dict[str, int], permlevel: int = 0) -> None:
     """Create or update a ``Custom DocPerm`` granting ``ptypes`` to ``role``.
 
     Idempotent. Mirrors what Frappe's Role Permissions Manager writes (a
-    ``Custom DocPerm`` child of the DocType, merged with the standard perms at
-    runtime by taking the most permissive value).
+    ``Custom DocPerm`` child of the DocType). NOTE: once a DocType has ANY
+    ``Custom DocPerm`` row, Frappe uses those rows INSTEAD of the standard
+    DocPerm (no merge) — so a grant must list every ptype the role needs,
+    including ``read``.
     """
     if not frappe.db.exists("DocType", doctype):
         print(f"  skip (doctype missing): {doctype}")
@@ -435,7 +476,7 @@ def _upsert_perm(doctype: str, role: str, ptypes: dict[str, int]) -> None:
 
     name = frappe.db.get_value(
         "Custom DocPerm",
-        {"parent": doctype, "role": role, "permlevel": 0, "if_owner": 0},
+        {"parent": doctype, "role": role, "permlevel": permlevel, "if_owner": 0},
     )
     if name:
         doc = frappe.get_doc("Custom DocPerm", name)
@@ -447,7 +488,7 @@ def _upsert_perm(doctype: str, role: str, ptypes: dict[str, int]) -> None:
                 "parenttype": "DocType",
                 "parentfield": "permissions",
                 "role": role,
-                "permlevel": 0,
+                "permlevel": permlevel,
             }
         )
 
@@ -468,7 +509,7 @@ def _upsert_perm(doctype: str, role: str, ptypes: dict[str, int]) -> None:
     doc.flags.ignore_permissions = True
     doc.save()
     granted = {k: v for k, v in ptypes.items() if v}
-    print(f"  grant {doctype} / {role} -> {granted}")
+    print(f"  grant {doctype} / {role} (level {permlevel}) -> {granted}")
 
 
 def grant_hr_permissions() -> dict:
@@ -477,6 +518,10 @@ def grant_hr_permissions() -> dict:
     for doctype, roles in PERMISSION_MATRIX.items():
         for role, ptypes in roles.items():
             _upsert_perm(doctype, role, ptypes)
+    for doctype, roles in FIELD_LEVEL_MATRIX.items():
+        for role, levels in roles.items():
+            for level, ptypes in levels.items():
+                _upsert_perm(doctype, role, ptypes, permlevel=level)
     frappe.db.commit()
     frappe.clear_cache()
     print("=== grant_hr_permissions done ===")

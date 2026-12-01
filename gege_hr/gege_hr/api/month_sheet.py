@@ -56,6 +56,7 @@ _WS_FIELDS = [
     "vn_auto_checkout",
     "need_review",
     "calculation_status",
+    "shift_instance",
 ]
 
 
@@ -266,10 +267,9 @@ def _load_sources(emps: list[str], start: date, end: date) -> dict:
     if not emps:
         return {k: {} for k in ("sessions", "leaves", "misses", "pending", "explanations", "edited")}
     sessions: dict = {}
-    for r in sorted(
-        _get_all(WS_DOCTYPE, _range(emps, "work_date", start, end, docstatus=True), _WS_FIELDS),
-        key=lambda r: str(r.get("planned_start") or ""),
-    ):
+    ws_rows = _get_all(WS_DOCTYPE, _range(emps, "work_date", start, end, docstatus=True), _WS_FIELDS)
+    _attach_rotation(ws_rows)
+    for r in sorted(ws_rows, key=lambda r: str(r.get("planned_start") or "")):
         sessions.setdefault(r.get("employee"), {}).setdefault(_d(r.get("work_date")), []).append(r)
 
     lwp = _lwp_types()
@@ -313,6 +313,32 @@ def _load_sources(emps: list[str], start: date, end: date) -> dict:
         "explanations": _explanations_by_date(emps, start, end),
         "edited": _edited_by_date(emps, start, end),
     }
+
+
+def _attach_rotation(ws_rows: list[dict]) -> None:
+    """Ca xoay: gắn ``rotation_source`` / ``rotation_review`` của lịch ca ngày vào
+    từng phiên (plans/plan-ca-xoay-hr.md) — ô ngày hiện "tự nhận" / "cần xem"."""
+    names = sorted({r.get("shift_instance") for r in ws_rows if r.get("shift_instance")})
+    if not names:
+        return
+    try:
+        if not frappe.get_meta("VN Employee Shift Instance").has_field("vn_rotation_group"):
+            return
+    except Exception:
+        return
+    by_name = {
+        r.get("name"): r
+        for r in _get_all(
+            "VN Employee Shift Instance",
+            {"name": ["in", names], "vn_rotation_group": ["is", "set"]},
+            ["name", "vn_rotation_source", "vn_rotation_review"],
+        )
+    }
+    for r in ws_rows:
+        si = by_name.get(r.get("shift_instance"))
+        if si:
+            r["rotation_source"] = si.get("vn_rotation_source") or ""
+            r["rotation_review"] = si.get("vn_rotation_review") or 0
 
 
 def _build_days(

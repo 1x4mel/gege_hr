@@ -383,3 +383,32 @@ def test_previous_month_math(payroll):
     y2, m2, f2, t2 = mod._previous_month(d(2026, 1, 15))
     assert (y2, m2) == (2025, 12)
     assert (f2, t2) == (d(2025, 12, 1), d(2025, 12, 31))
+
+
+def test_blocked_month_still_records_heartbeat(payroll, monkeypatch):
+    """FIX 2026-12-01: heartbeat = job còn chạy — tháng vướng vẫn ghi nhịp
+    (trước đây không ghi → health đỏ sau 32h, báo "engine chết" mỗi 10')."""
+    import gege_hr.gege_hr.utils.health as health_mod
+
+    stub, mod, _ = payroll
+    _clean_month(stub)
+    stub.pending_tickets = 3
+    beats = []
+    monkeypatch.setattr(health_mod, "record_heartbeat", lambda key, **kw: beats.append((key, kw)))
+    monkeypatch.setattr(mod, "calculate_payroll_review", lambda name=None: {})
+    res = mod.auto_close_payroll(today=stub.today)
+    assert res["results"][0]["action"] == "blocked"
+    assert beats and beats[0][0] == "payroll.auto_close_payroll"
+    assert beats[0][1]["summary"]["all_clean"] is False
+
+
+def test_no_activity_still_records_heartbeat(payroll, monkeypatch):
+    import gege_hr.gege_hr.utils.health as health_mod
+
+    stub, mod, _ = payroll
+    _clean_month(stub)
+    stub.ws_companies = []
+    beats = []
+    monkeypatch.setattr(health_mod, "record_heartbeat", lambda key, **kw: beats.append(key))
+    mod.auto_close_payroll(today=stub.today)
+    assert beats == ["payroll.auto_close_payroll"]
