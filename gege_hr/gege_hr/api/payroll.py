@@ -3290,11 +3290,17 @@ def auto_close_payroll(today=None) -> dict:
                 pass
             results.append({"company": company, "action": "error"})
 
-    # Heartbeat ONLY when every company closed clean this month (AC4: a
-    # blocked month leaves the heartbeat stale → health tab goes red).
-    if companies and all_clean:
-        try:
-            _health.record_heartbeat("payroll.auto_close_payroll", summary={"results": results})
-        except Exception:
-            pass
+    # Heartbeat = "job còn chạy" — ghi MỖI lần chạy xong, kể cả khi kỳ lương
+    # còn vướng (FIX 2026-12-01). Trước đây chỉ ghi khi chốt sạch → tháng vướng
+    # phiếu Pending làm health đỏ sau 32h và alert_if_unhealthy báo "engine có
+    # thể đã chết" vào chuông HR Manager mỗi 10 phút (huynvh 3267 thông báo từ
+    # 10/09). Kỳ lương vướng đã có kênh riêng: thông báo "CÒN VƯỚNG" hằng ngày
+    # từ ngày 6 (AC4) + summary ``all_clean`` của heartbeat.
+    try:
+        _health.record_heartbeat(
+            "payroll.auto_close_payroll",
+            summary={"all_clean": bool(all_clean), "results": results},
+        )
+    except Exception:
+        pass
     return {"ok": True, "month": month_str, "year": year, "results": results}

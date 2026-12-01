@@ -194,24 +194,55 @@ def shift_type_options() -> list[dict]:
 
 
 @frappe.whitelist()
-def team_schedule(from_date: str | None = None, to_date: str | None = None) -> list[dict]:
-    """Plan §10.3 — manager team schedule window (LEGACY shape, deprecated).
+def team_schedule(from_date: str | None = None, to_date: str | None = None) -> dict:
+    """Plan §10.3 — lịch ca của team trong một khoảng ngày (trang /hr/team/schedule).
 
-    Kept for backward compatibility with deployed SPA calls. New code (and the
-    /hr/team/schedule grid) should use :func:`team_schedule_grid` — batched,
-    instance-aware, with a per-cell action matrix
-    (plans/plan-team-schedule-desk-free.md §4 WP1).
+    Trả ``{from_date, to_date, members: [{name, employee_name, department, shifts}]}``
+    — đúng hợp đồng SPA ``fetchTeamSchedule`` mong đợi. FIX 2026-12-01: trước đây trả
+    một list trần (shape cũ) nên trang đọc ``res.members`` = rỗng → "Lịch team" luôn
+    0 nhân viên. Mỗi ca = một dòng ``my_schedule`` (ca xoay đã nhận diện / nhãn ca xoay
+    chưa nhận diện) + ``shift_type_name`` + ``name`` / ``status`` của lịch ca ngày (SI)
+    nếu đã sinh — nút Huỷ / Hoàn tác một ngày cần hai trường này.
     """
     manager_emp, is_hr = _team_schedule_viewer()
     today = tz_utils.now_in_portal().date()
     start = getdate(from_date) if from_date else today
     end = getdate(to_date) if to_date else today + timedelta(days=6)
     members = _team_scope_members(manager_emp, is_hr)
+    names = [m.get("name") for m in members if m.get("name")]
+    inst: dict = {}
+    if names:
+        try:
+            for r in frappe.db.get_all(
+                "VN Employee Shift Instance",
+                filters={
+                    "employee": ["in", names],
+                    "docstatus": 1,
+                    "work_date": ["between", [start, end]],
+                },
+                fields=["name", "employee", "work_date", "status"],
+            ):
+                inst[(r.get("employee"), str(r.get("work_date"))[:10])] = r
+        except Exception:
+            inst = {}
     result = []
     for m in members:
         sched = my_schedule(employee=m.name, from_date=start.isoformat(), to_date=end.isoformat())
-        result.append({"name": m.get("name"), "employee_name": m.get("employee_name"), "shifts": sched})
-    return result
+        for s in sched:
+            s["shift_type_name"] = s.get("shift_type_name") or s.get("shift_type")
+            si = inst.get((m.get("name"), str(s.get("work_date"))[:10]))
+            if si:
+                s["name"] = si.get("name")
+                s["status"] = si.get("status")
+        result.append(
+            {
+                "name": m.get("name"),
+                "employee_name": m.get("employee_name"),
+                "department": m.get("department"),
+                "shifts": sched,
+            }
+        )
+    return {"from_date": start.isoformat(), "to_date": end.isoformat(), "members": result}
 
 
 # --------------------------------------------------------------------------- #
