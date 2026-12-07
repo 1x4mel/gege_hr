@@ -35,25 +35,54 @@ PREFIXES = {
 _PREFIX_TO_DOCTYPE = {v: k for k, v in PREFIXES.items()}
 
 
+def _used_max(prefix: str, stamp: str) -> int:
+    """Highest sequence already stored for ``PREFIX-YYMMDD-`` (0 if none).
+
+    Names are zero-padded to 6 digits, so ``max(name)`` on the primary key is
+    the numeric max for any realistic day.
+    """
+    doctype = _PREFIX_TO_DOCTYPE.get(prefix)
+    if not doctype:
+        return 0
+    rows = frappe.db.sql(
+        f"select max(name) from `tab{doctype}` where name like %s",
+        (f"{prefix}-{stamp}-%",),
+    )
+    last = rows[0][0] if rows else None
+    m = re.fullmatch(rf"{re.escape(prefix)}-{stamp}-(\d+)", str(last or ""))
+    return int(m.group(1)) if m else 0
+
+
 def _next_sequence(prefix: str, stamp: str) -> int:
-    """Deterministic-ish 6-digit counter from a Redis INCR per prefix+day."""
+    """6-digit counter from a Redis INCR per prefix+day, never behind the DB.
+
+    The Redis cache is not persisted: a restart (the .116 reboot of
+    07/12/2026 13:17) or a cache flush mid-day resets the counter to 1, and
+    every insert then collides with the names created earlier that day
+    (``VN Mobile Checkin Attempt MC-261207-000007 already exists`` — the
+    employee cannot check in/out until enough failed attempts push the
+    counter past the morning's last name). So after INCR, compare with the
+    highest name already stored today and jump the counter past it.
+    """
+    key = f"gege_hr:seq:{prefix}:{stamp}"
     try:
-        n = frappe.cache().incr(f"gege_hr:seq:{prefix}:{stamp}")
+        cache = frappe.cache()
+        n = int(cache.incr(key))
     except Exception:
-        # Redis unavailable: the OLD fallback counted "VN Attendance Raw Log"
-        # for EVERY prefix — a meaningless number that produced existing names
-        # (DuplicateEntryError) on WS/CR/SAR/... inserts. Count the prefix's
-        # own doctype + the number already used with today's stamp instead.
-        doctype = _PREFIX_TO_DOCTYPE.get(prefix)
-        if not doctype:
-            return 1
+        # Redis unavailable: continue after the highest name already used
+        # today for this prefix's own doctype.
         try:
-            total = frappe.db.count(doctype) or 0
-            used_today = frappe.db.count(doctype, {"name": ["like", f"{prefix}-{stamp}-%"]})
-            n = max(total, used_today) + 1
+            return _used_max(prefix, stamp) + 1
         except Exception:
             return 1
-    return int(n)
+    try:
+        used = _used_max(prefix, stamp)
+    except Exception:
+        return n
+    if n <= used:
+        # Atomic: concurrent callers may both jump — that only leaves gaps.
+        n = int(cache.incrby(key, used - n + 1))
+    return n
 
 
 def set_yymmdd_name(doc, method: str | None = None) -> None:
